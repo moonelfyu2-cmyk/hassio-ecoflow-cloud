@@ -1,5 +1,5 @@
 import logging
-from typing import Any, override
+from typing import Any, ClassVar, override
 
 from homeassistant.components.number import NumberEntity
 from homeassistant.components.select import SelectEntity
@@ -13,21 +13,59 @@ from custom_components.ecoflow_cloud.devices.internal.proto import (
     ef_delta_pro_ultra_x_pb2 as dpux,
 )
 from custom_components.ecoflow_cloud.sensor import (
+    AmpSensorEntity,
     BatteryLimitSensorEntity,
     FrequencySensorEntity,
-    InRawWattsSolarSensorEntity,
+    InRawVoltSolarSensorEntity,
     InWattsSensorEntity,
     LevelSensorEntity,
+    MiscSensorEntity,
     OutWattsSensorEntity,
     QuotaStatusSensorEntity,
     RemainSensorEntity,
+    StateOfHealthSensorEntity,
     TempSensorEntity,
+    VoltSensorEntity,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
 # The DPU X supports up to 10 external battery packs.
 MAX_PACKS = 10
+
+
+class _PhaseWattsSensorEntity(InWattsSensorEntity):
+    """Reports phase power (W) by multiplying a voltage key with an amperage key."""
+
+    def __init__(
+        self,
+        client: EcoflowApiClient,
+        device: Any,
+        volt_key: str,
+        amp_key: str,
+        title: str,
+        enabled: bool = False,
+    ) -> None:
+        super().__init__(client, device, volt_key, title, enabled)
+        self._amp_key = amp_key
+        self._attr_unique_id += f"-{amp_key.replace('_', '-')}-watts"
+
+    def _update_value(self, val: Any) -> bool:
+        amp_val = self._device.data.params.get(self._amp_key, 0.0)
+        return super()._update_value(float(val) * float(amp_val))
+
+
+class _ChargingStateTextEntity(MiscSensorEntity):
+    """Translates cms_chg_dsg_state (int) into a descriptive text label."""
+
+    _LABELS: ClassVar[dict[int, str]] = {0: "Not Charging", 1: "Discharging", 2: "Charging"}
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._attr_unique_id += "-text"
+
+    def _update_value(self, val: Any) -> bool:
+        return super()._update_value(self._LABELS.get(int(val), "Unknown"))
 
 
 class DeltaProUltraX(DeltaPro3):
@@ -64,7 +102,13 @@ class DeltaProUltraX(DeltaPro3):
                 LevelSensorEntity(client, self, f"bp_{n}_soc", const.BATTERY_N_LEVEL % n, False)
                 for n in range(1, MAX_PACKS + 1)
             ],
-            InWattsSensorEntity(client, self, "pow_get_ac_in", const.AC_IN_POWER, False),
+            # AC input: DPU X does not send pow_get_ac_in; expose per-phase V/A instead.
+            VoltSensorEntity(client, self, "plug_in_info_l1_vol", "AC Input L1 Voltage", False),
+            AmpSensorEntity(client, self, "plug_in_info_l1_amp", "AC Input L1 Current", False),
+            _PhaseWattsSensorEntity(client, self, "plug_in_info_l1_vol", "plug_in_info_l1_amp", "AC Input L1 Power", False),
+            VoltSensorEntity(client, self, "plug_in_info_l2_vol", "AC Input L2 Voltage", False),
+            AmpSensorEntity(client, self, "plug_in_info_l2_amp", "AC Input L2 Current", False),
+            _PhaseWattsSensorEntity(client, self, "plug_in_info_l2_vol", "plug_in_info_l2_amp", "AC Input L2 Power", False),
             OutWattsSensorEntity(client, self, "pow_get_ac", const.AC_OUT_POWER, False),
             # HV/LV = the 240V (line-to-line) and 120V (line-to-neutral) rails of the
             # split-phase output — the X has no HV/LV concept; name by voltage.
@@ -72,8 +116,8 @@ class DeltaProUltraX(DeltaPro3):
             OutWattsSensorEntity(client, self, "pow_get_ac_lv_out", "AC 120V Output Power", False),
             # Two symmetric high-voltage PV inputs (80-500 V, 5 kW each) — not HV/LV
             # like the non-X Delta Pro Ultra; name them as circuits 1/2 per the manual.
-            InRawWattsSolarSensorEntity(client, self, "pow_get_pv_h", const.SOLAR_1_IN_POWER, False),
-            InRawWattsSolarSensorEntity(client, self, "pow_get_pv_l", const.SOLAR_2_IN_POWER, False),
+            InRawVoltSolarSensorEntity(client, self, "pv_vin_ref", const.SOLAR_1_IN_VOLTS, False),
+            InRawVoltSolarSensorEntity(client, self, "pv2_vin_ref", const.SOLAR_2_IN_VOLTS, False),
             FrequencySensorEntity(client, self, "ac_out_freq", "AC Output Frequency", False),
             # Per-phase output power, signed to preserve direction.
             OutWattsSensorEntity(client, self, "pow_get_l1", "AC Output Power L1", False),
@@ -85,6 +129,38 @@ class DeltaProUltraX(DeltaPro3):
                 TempSensorEntity(client, self, f"bp_{n}_temp", const.BATTERY_N_TEMP % n, False)
                 for n in range(1, MAX_PACKS + 1)
             ],
+            # Inverter / LLC / PCS temperatures.
+            TempSensorEntity(client, self, "inv_ntc_temp2", "Inverter Temperature 2", False),
+            TempSensorEntity(client, self, "inv_ntc_temp3", "Inverter Temperature 3", False),
+            TempSensorEntity(client, self, "llc_ntc_temp", "LLC Temperature", False),
+            TempSensorEntity(client, self, "temp_pcs_ac", "PCS AC Temperature", False),
+            TempSensorEntity(client, self, "temp_pcs_dc", "PCS DC Temperature", False),
+            # Power conversion bus metrics.
+            VoltSensorEntity(client, self, "llc_bat_vol", "Battery Bus Voltage", False),
+            AmpSensorEntity(client, self, "llc_bat_cur", "Battery Bus Current", False),
+            VoltSensorEntity(client, self, "cms_batt_vol", "CMS Battery Voltage", False),
+            AmpSensorEntity(client, self, "cms_batt_amp", "CMS Battery Current", False),
+            StateOfHealthSensorEntity(client, self, "cms_batt_soh", "Battery State of Health", False),
+            VoltSensorEntity(client, self, "mppt_bat_vol", "MPPT Battery Voltage", False),
+            AmpSensorEntity(client, self, "mppt_bat_amp", "MPPT Battery Current", False),
+            VoltSensorEntity(client, self, "inv_bus_vol", "Inverter Bus Voltage", False),
+            # Charging state (0=idle, 1=discharging, 2=charging per DP3 proto).
+            MiscSensorEntity(client, self, "cms_chg_dsg_state", "Charging State", False),
+            _ChargingStateTextEntity(client, self, "cms_chg_dsg_state", "Charging State Text", False),
+            # MPPT pause-event counters.
+            MiscSensorEntity(client, self, "pv_pause_cnt", "Solar 1 MPPT Pause Count", False),
+            MiscSensorEntity(client, self, "pv2_pause_cnt", "Solar 2 MPPT Pause Count", False),
+            # Firmware / hardware versions (diagnostic).
+            MiscSensorEntity(client, self, "bms_firm_ver", "BMS Firmware Version", False),
+            MiscSensorEntity(client, self, "pd_firm_ver", "PD Firmware Version", False),
+            MiscSensorEntity(client, self, "llc_firm_ver", "LLC Firmware Version", False),
+            MiscSensorEntity(client, self, "iot_firm_ver", "IoT Firmware Version", False),
+            MiscSensorEntity(client, self, "mppt_hardware_ver", "MPPT Hardware Version", False),
+            # Error codes (diagnostic).
+            MiscSensorEntity(client, self, "errcode", "Error Code", False),
+            MiscSensorEntity(client, self, "bms_err_code", "BMS Error Code", False),
+            MiscSensorEntity(client, self, "mppt_err_code", "MPPT Error Code", False),
+            MiscSensorEntity(client, self, "pd_err_code", "PD Error Code", False),
         ]
 
     @override
